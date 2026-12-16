@@ -53,6 +53,7 @@ from datetime import datetime, timezone, timedelta
 
 try:
     import requests
+    from requests.utils import cookiejar_from_dict
 except ImportError:
     sys.exit("缺少依赖 requests，请先安装：pip install requests")
 
@@ -122,6 +123,20 @@ def load_config():
     return accounts
 
 
+def _parse_cookie(cookie):
+    """把 "A2=...; A2O=..." 解析成 dict"""
+    jar = {}
+    for part in cookie.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        if k:
+            jar[k] = v.strip()
+    return jar
+
+
 def _extract_reward(html):
     """从签到页 HTML 提取奖励信息，返回 '获得 X 铜币' 或 ''"""
     patterns = [
@@ -139,22 +154,26 @@ def _extract_reward(html):
 
 def checkin(name, cookie):
     """签到，返回 (success: bool, reward: str)"""
+    # 把 Cookie 放进 session 内置 jar，让 V2EX 在响应里下发的 PB3_SESSION 等
+    # 服务端会话 cookie 能正确保存并在后续请求中带上（旧写法手动设 Cookie 头时，
+    # 后续请求的 Cookie 头不会带上响应下发的 PB3_SESSION，导致 redeem 被服务端拒绝）。
     s = requests.Session()
+    s.cookies = cookiejar_from_dict(_parse_cookie(cookie))
     s.headers.update({
         "User-Agent": UA,
-        "Cookie": cookie,
         "Referer": f"{BASE_URL}/mission/daily",
         "Accept-Language": "zh-CN,zh;q=0.9",
     })
 
-    # 1. 访问签到页
+    # 1. 访问签到页（顺便让服务端下发/刷新 PB3_SESSION）
     r = s.get(f"{BASE_URL}/mission/daily", timeout=TIMEOUT, allow_redirects=True)
 
     # 未登录会重定向到 /signin，或页面提示需登录
     if "/signin" in r.url or "You need to sign in" in r.text or "请先登录" in r.text:
         log(name, "X 未登录或 Cookie 已失效")
         return False, "未登录或 Cookie 已失效"
-    if "每日登录奖励已领取" in r.text:
+    # 已签到判定：既要出现“每日登录奖励已领取”，页面里也不能还有 redeem 按钮
+    if "每日登录奖励已领取" in r.text and "/mission/daily/redeem" not in r.text:
         reward = _extract_reward(r.text)
         msg = f"今日已签过（{reward}）" if reward else "今日已签过"
         log(name, f"OK {msg}")
@@ -169,39 +188,63 @@ def checkin(name, cookie):
         return False, "未找到签到 token"
     once = m.group(1)
 
-    # 3. 领取奖励
+    # 3. 领取奖励（r2 的 302 自动跟随后就是刷新后的签到页）
+    #    注意：V2EX 的 redeem 无论成功还是被服务端拒绝，都会 302 跳回 /mission/daily，
+    #    在 allow_redirects=True 下拿到的永远是 HTTP 200，不能用状态码判断成败。
+    time.sleep(1.5)
     r2 = s.get(f"{BASE_URL}/mission/daily/redeem?once={once}",
                timeout=TIMEOUT, allow_redirects=True)
-    if r2.status_code != 200:
-        log(name, f"X 签到失败 HTTP {r2.status_code}")
-        return False, f"签到失败 HTTP {r2.status_code}"
+    if "/signin" in r2.url:
+        log(name, "X 领取后登录态失效（被重定向到登录页）")
+        return False, "领取后登录态失效"
 
-    # 4. 领取后从"再次请求的签到页"和 redeem 响应里提取奖励
-    #    （V2EX 的"已成功领取 X 铜币"提示框只在领取瞬间显示，刷新即消失）
-    time.sleep(1)
-    r3 = s.get(f"{BASE_URL}/mission/daily", timeout=TIMEOUT, allow_redirects=True)
-    pages = [r3.text if r3.status_code == 200 else "", r2.text]
+    # 4. 关键校验：redeem 完再 GET 一次签到页，看“领取 X 铜币”按钮（redeem 链接）是否消失
+    #    - 仍出现 /mission/daily/redeem → 服务端拒绝了 redeem，判定失败
+    #    - 按钮消失 / 出现“每日登录奖励已领取” → 判定成功
+    #    （“已成功领取 X 铜币”的提示只在领取瞬间显示，刷新即消失，奖励数字优先从 r2 里找）
+    page2 = r2.text if r2.status_code == 200 else ""
+    # 领奖后立刻再取签到页校验状态；V2EX 对短时间连续请求会返回 429，遇到就等几秒重试一次
+    r3 = None
+    for attempt in range(3):
+        time.sleep(1.5 if attempt == 0 else 3)
+        r3 = s.get(f"{BASE_URL}/mission/daily", timeout=TIMEOUT, allow_redirects=True)
+        if "/signin" in r3.url:
+            log(name, "X 领取后登录态失效（被重定向到登录页）")
+            return False, "领取后登录态失效"
+        if r3.status_code == 200:
+            break
+        if r3.status_code not in (429, 500, 502, 503, 504):
+            break
+    if r3.status_code != 200:
+        log(name, f"X 签到校验失败：签到页返回 HTTP {r3.status_code}")
+        return False, f"签到校验失败 HTTP {r3.status_code}"
+    page3 = r3.text
 
-    # 5. 多重正则提取奖励（两个页面都试）
-    for page in pages:
+    # 以两个页面中任意一个还带 redeem 链接为准（r2 若是限流/错误页则看 r3）
+    if "/mission/daily/redeem" in page2 or "/mission/daily/redeem" in page3:
+        target = page2 if "/mission/daily/redeem" in page2 else page3
+        idx = target.find("/mission/daily/redeem")
+        snippet = target[max(0, idx - 80):idx + 80].replace("\n", " ").strip()
+        log(name, "X 签到失败：redeem 后签到按钮仍在（服务端拒绝了本次 redeem）")
+        log(name, f"诊断 片段: ...{snippet}...")
+        return False, "签到未生效（服务端拒绝了 redeem）"
+
+    # 5. 只有确认页面出现“每日登录奖励已领取”（且按钮已消失）才算成功；
+    #    否则可能是被限流/错误页/页面改版，不能当成功
+    if "每日登录奖励已领取" not in page3 and "每日登录奖励已领取" not in page2:
+        idx = page3.find("每日登录奖励")
+        snippet = page3[max(0, idx - 40):idx + 120].replace("\n", " ").strip() if idx >= 0 else page3[:160].replace("\n", " ")
+        log(name, "X 签到结果无法确认：按钮已消失但页面未出现“每日登录奖励已领取”")
+        log(name, f"诊断 片段: ...{snippet}...")
+        return False, "签到结果无法确认"
+
+    for page in (page2, page3):
         reward = _extract_reward(page)
         if reward:
             log(name, f"OK 签到成功（{reward}）")
             return True, reward
 
-    # 诊断：打印疑似片段，方便下次精确定位
-    for page in pages:
-        for kw in ["铜币", "银币", "金币", "领取", "奖励"]:
-            idx = page.find(kw)
-            if idx >= 0:
-                snippet = page[max(0, idx - 40):idx + 60].strip()
-                log(name, f"诊断 [{kw}] 片段: ...{snippet}...")
-                break
-        else:
-            continue
-        break
-
-    log(name, "OK 签到成功")
+    log(name, "OK 签到成功（奖励数字未识别）")
     return True, "签到成功（奖励信息未识别）"
 
 
